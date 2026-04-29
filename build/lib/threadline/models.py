@@ -16,12 +16,12 @@ class ThreadlineEvent(BaseModel):
     timestamp: datetime
     service_name: str
     environment: str
-
     route: str | None = None
     transport: str | None = None
     event_kind: str
     status: str
-
+    correlation_id: str | None = None
+    flow_id: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     error: EventErrorInfo | None = None
 

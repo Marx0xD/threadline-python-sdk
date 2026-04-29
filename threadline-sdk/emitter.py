@@ -1,1 +1,0 @@
-## send events via http or socket connection 
