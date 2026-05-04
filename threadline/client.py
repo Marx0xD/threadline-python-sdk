@@ -5,7 +5,8 @@ from .config import Settings
 from .context import get_correlation_id, get_flow_id
 from .emitter import Emitter
 from .models import EventErrorInfo, HttpRequestEventFields, ThreadlineEvent, SidecarAckResponse, utc_now
-
+from threadline.telemetry.otel import ThreadlineTelemetry
+from threadline.tracing.auto_user_code import UserCodeAutoTracer
 
 class Threadline:
     def __init__(
@@ -15,6 +16,10 @@ class Threadline:
         sidecar_url: str,
         timeout_seconds: float = 2.0,
         enabled: bool = True,
+        auto_trace_project_root: str | None = None,
+        auto_trace_include_paths: list[str] | None = None,
+        auto_trace_exclude_paths: list[str] | None = None,
+        auto_trace_max_depth: int = 25,
     ):
         self.settings = Settings(
             service_name=service_name,
@@ -24,6 +29,20 @@ class Threadline:
             enabled=enabled,
         )
         self.emitter = Emitter(self.settings)
+        self.telemetry = ThreadlineTelemetry(
+            service_name=service_name,
+            environment=environment,
+        )
+        self.telemetry.setup()
+
+        self.auto_tracer = UserCodeAutoTracer(
+            telemetry=self.telemetry,
+            project_root=auto_trace_project_root,
+            include_paths=auto_trace_include_paths,
+            exclude_paths=auto_trace_exclude_paths,
+            max_depth=auto_trace_max_depth,
+        )
+        self.auto_tracer.install()
 
     def emit(
         self,
@@ -115,4 +134,9 @@ class Threadline:
         )
 
     def close(self) -> None:
+        self.auto_tracer.uninstall()
+
+        # keep your existing emitter/session close here
+
+        self.telemetry.shutdown()
         self.emitter.close()

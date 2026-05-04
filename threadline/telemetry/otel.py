@@ -1,0 +1,284 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+from time import time_ns
+from typing import Any, Iterator, TextIO
+
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode
+
+
+_request_otel_spans: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+    "threadline_request_otel_spans",
+    default=None,
+)
+
+
+class ThreadlineTelemetry:
+    def __init__(
+        self,
+        *,
+        service_name: str,
+        environment: str,
+        sdk_name: str = "threadline-python-sdk",
+        sdk_version: str = "0.1.0",
+        console_exporter_enabled: bool = True,
+        otel_output_file: str | None = "threadline-otel-spans.jsonl",
+    ):
+        self.service_name = service_name
+        self.environment = environment
+        self.sdk_name = sdk_name
+        self.sdk_version = sdk_version
+        self.console_exporter_enabled = console_exporter_enabled
+        self.otel_output_file = otel_output_file
+
+        self.provider: TracerProvider | None = None
+        self.tracer = trace.get_tracer(self.sdk_name, self.sdk_version)
+
+        self._otel_file_handle: TextIO | None = None
+
+    def begin_request_span_group(self):
+        return _request_otel_spans.set([])
+
+    def end_request_span_group(self, token) -> None:
+        _request_otel_spans.reset(token)
+
+    def setup(self) -> None:
+        resource = Resource.create(
+            {
+                "service.name": self.service_name,
+                "deployment.environment": self.environment,
+                "threadline.sdk.name": self.sdk_name,
+                "threadline.sdk.version": self.sdk_version,
+            }
+        )
+
+        provider = TracerProvider(resource=resource)
+
+        if self.console_exporter_enabled:
+            exporter = self._build_console_exporter()
+            provider.add_span_processor(BatchSpanProcessor(exporter))
+
+        trace.set_tracer_provider(provider)
+
+        self.provider = provider
+        self.tracer = trace.get_tracer(self.sdk_name, self.sdk_version)
+
+    def _build_console_exporter(self) -> ConsoleSpanExporter:
+        if self.otel_output_file is None:
+            return ConsoleSpanExporter()
+
+        output_path = Path(self.otel_output_file)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self._otel_file_handle = output_path.open("a", encoding="utf-8")
+
+        return ConsoleSpanExporter(out=self._otel_file_handle)
+
+    @contextmanager
+    def start_http_server_span(
+        self,
+        *,
+        method: str,
+        route: str,
+        url: str,
+        attributes: dict[str, Any] | None = None,
+    ) -> Iterator[Span]:
+        attrs = {
+            "http.request.method": method,
+            "http.route": route,
+            "url.full": url,
+            "threadline.span.kind": "http.server",
+        }
+
+        if attributes:
+            attrs.update(attributes)
+
+        span_name = f"{method} {route}"
+        with self.tracer.start_as_current_span(
+            span_name,
+            kind=SpanKind.SERVER,
+            attributes=attrs,
+        ) as span:
+            yield span
+
+    @contextmanager
+    def start_user_function_span(
+        self,
+        *,
+        name: str,
+        file_path: str,
+        line_number: int,
+        function_name: str,
+        module_name: str,
+    ) -> Iterator[Span]:
+        attrs = {
+            "threadline.span.kind": "user.function",
+            "code.filepath": file_path,
+            "code.lineno": line_number,
+            "code.function": function_name,
+            "code.module": module_name,
+            "threadline.auto_trace": True,
+        }
+        start_time_ns = time_ns()
+        parent_span_id = self._current_span_id()
+
+        with self.tracer.start_as_current_span(
+            name,
+            kind=SpanKind.INTERNAL,
+            attributes=attrs,
+        ) as span:
+            try:
+                yield span
+            finally:
+                end_time_ns = time_ns()
+                self._record_request_span(
+                    span=span,
+                    name=name,
+                    kind="INTERNAL",
+                    attributes=attrs,
+                    start_time_ns=start_time_ns,
+                    end_time_ns=end_time_ns,
+                    parent_span_id=parent_span_id,
+                )
+
+    def get_request_otel_metadata(
+        self,
+        *,
+        request_span: Span | None = None,
+        request_span_name: str | None = None,
+        request_span_attributes: dict[str, Any] | None = None,
+        request_span_start_time_ns: int | None = None,
+        request_span_end_time_ns: int | None = None,
+    ) -> dict[str, Any]:
+        trace_context = self.get_current_trace_context()
+        spans = _request_otel_spans.get() or []
+        metadata: dict[str, Any] = {
+            "trace_id": trace_context["trace_id"],
+            "span_id": trace_context["span_id"],
+            "spans": list(spans),
+        }
+
+        if request_span is not None:
+            metadata["request_span"] = self._span_snapshot(
+                span=request_span,
+                name=request_span_name,
+                kind="SERVER",
+                attributes=request_span_attributes or {},
+                start_time_ns=request_span_start_time_ns,
+                end_time_ns=request_span_end_time_ns,
+            )
+
+        return metadata
+
+    def get_current_trace_context(self) -> dict[str, str | None]:
+        span = trace.get_current_span()
+        span_context = span.get_span_context()
+
+        if not span_context or not span_context.is_valid:
+            return {"trace_id": None, "span_id": None}
+
+        return {
+            "trace_id": format(span_context.trace_id, "032x"),
+            "span_id": format(span_context.span_id, "016x"),
+        }
+
+    def mark_span_error(self, span: Span, exc: Exception) -> None:
+        span.record_exception(exc)
+        span.set_status(Status(StatusCode.ERROR, str(exc)))
+
+    def _current_span_id(self) -> str | None:
+        span_context = trace.get_current_span().get_span_context()
+
+        if not span_context or not span_context.is_valid:
+            return None
+
+        return format(span_context.span_id, "016x")
+
+    def _record_request_span(
+        self,
+        *,
+        span: Span,
+        name: str,
+        kind: str,
+        attributes: dict[str, Any],
+        start_time_ns: int,
+        end_time_ns: int,
+        parent_span_id: str | None,
+    ) -> None:
+        spans = _request_otel_spans.get()
+
+        if spans is None:
+            return
+
+        spans.append(
+            self._span_snapshot(
+                span=span,
+                name=name,
+                kind=kind,
+                attributes=attributes,
+                start_time_ns=start_time_ns,
+                end_time_ns=end_time_ns,
+                parent_span_id=parent_span_id,
+            )
+        )
+
+    def _span_snapshot(
+        self,
+        *,
+        span: Span,
+        name: str | None,
+        kind: str,
+        attributes: dict[str, Any],
+        start_time_ns: int | None = None,
+        end_time_ns: int | None = None,
+        parent_span_id: str | None = None,
+    ) -> dict[str, Any]:
+        span_context = span.get_span_context()
+        status = getattr(span, "status", None)
+        status_code = getattr(getattr(status, "status_code", None), "name", None)
+        status_description = getattr(status, "description", None)
+
+        snapshot: dict[str, Any] = {
+            "name": name,
+            "trace_id": (
+                format(span_context.trace_id, "032x")
+                if span_context and span_context.is_valid
+                else None
+            ),
+            "span_id": (
+                format(span_context.span_id, "016x")
+                if span_context and span_context.is_valid
+                else None
+            ),
+            "parent_span_id": parent_span_id,
+            "kind": kind,
+            "status_code": status_code,
+            "status_description": status_description,
+            "attributes": attributes,
+        }
+
+        if start_time_ns is not None:
+            snapshot["start_time_unix_nano"] = start_time_ns
+
+        if end_time_ns is not None:
+            snapshot["end_time_unix_nano"] = end_time_ns
+
+        if start_time_ns is not None and end_time_ns is not None:
+            snapshot["duration_ms"] = (end_time_ns - start_time_ns) / 1_000_000
+
+        return snapshot
+
+    def shutdown(self) -> None:
+        if self.provider is not None:
+            self.provider.shutdown()
+            self.provider = None
+
+        if self._otel_file_handle is not None:
+            self._otel_file_handle.close()
+            self._otel_file_handle = None
