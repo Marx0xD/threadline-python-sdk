@@ -4,7 +4,7 @@ from uuid import uuid4
 from .config import Settings
 from .context import get_correlation_id, get_flow_id
 from .emitter import Emitter
-from .models import ClientAddress, EventErrorInfo, ThreadlineEvent, SidecarAckResponse, utc_now
+from .models import EventErrorInfo, HttpRequestEventFields, ThreadlineEvent, SidecarAckResponse, utc_now
 
 
 class Threadline:
@@ -34,25 +34,12 @@ class Threadline:
         transport: str | None = None,
         correlation_id: str | None = None,
         flow_id: str | None = None,
-        method: str | None = None,
-        url: str | None = None,
-        params: dict[str, Any] | None = None,
-        header: dict[str, Any] | None = None,
-        cookies: dict[str, Any] | None = None,
-        body: Any | None = None,
-        client_address: ClientAddress | None = None,
+        request: HttpRequestEventFields | None = None,
         metadata: dict[str, Any] | None = None,
         error: EventErrorInfo | None = None,
     ) -> SidecarAckResponse:
         event = ThreadlineEvent(
             event_id=f"evt_{uuid4().hex}",
-            method=method,
-            url=url,
-            params=params,
-            header=header,
-            cookies=cookies,
-            body=body,
-            client_address=client_address,
             timestamp=utc_now(),
             service_name=self.settings.service_name,
             environment=self.settings.environment,
@@ -64,6 +51,7 @@ class Threadline:
             flow_id=flow_id or get_flow_id(),
             metadata=metadata or {},
             error=error,
+            request=request,
         )
         return self.emitter.emit(event)
 

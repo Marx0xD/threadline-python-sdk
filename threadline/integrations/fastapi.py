@@ -7,6 +7,8 @@ from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from threadline.integrations.utils.get_expected_body_schema import get_expected_body_schema
+
 from ..client import Threadline
 from ..context import (
     reset_correlation_id,
@@ -14,7 +16,7 @@ from ..context import (
     set_correlation_id,
     set_flow_id,
 )
-from ..models import ClientAddress, EventErrorInfo
+from ..models import ClientAddress, EventErrorInfo, HttpRequestEventFields
 
 
 async def _maybe_json_body(request: Request) -> Any | None:
@@ -39,16 +41,16 @@ def _client_address(request: Request) -> ClientAddress | None:
     return ClientAddress(host=request.client.host, port=request.client.port)
 
 
-def _request_event_fields(request: Request, body: Any | None) -> dict[str, Any]:
-    return {
-        "method": request.method,
-        "url": str(request.url),
-        "params": dict(request.query_params),
-        "header": dict(request.headers),
-        "cookies": request.cookies,
-        "body": body,
-        "client_address": _client_address(request),
-    }
+def _request_event_fields(request: Request, body: Any | None) -> HttpRequestEventFields:
+    return HttpRequestEventFields(
+        method=request.method,
+        url=str(request.url),
+        params=dict(request.query_params),
+        headers=dict(request.headers),
+        cookies=request.cookies,
+        body=body,
+        client_address=_client_address(request),
+    )
 
 
 class ThreadlineMiddleware(BaseHTTPMiddleware):
@@ -69,16 +71,14 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
         flow_id = f"flow_{uuid4().hex}"
         correlation_token = set_correlation_id(correlation_id)
         flow_token = set_flow_id(flow_id)
-
         route = request.url.path
         method = request.method
-
         self.threadline.emit(
             event_kind="http.request.started",
             status="started",
             route=route,
             transport="http",
-            **request_fields,
+            request=request_fields,
             metadata={
                 "method": method,
             },
@@ -86,13 +86,16 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
 
         try:
             response = await call_next(request)
+            expected_body_schema = get_expected_body_schema(request)
+            print("Expected body schema:", expected_body_schema)
+            request_fields.expected_body_schema = expected_body_schema
 
             self.threadline.emit(
                 event_kind="http.request.completed",
                 status="completed",
                 route=route,
                 transport="http",
-                **request_fields,
+                request=request_fields,
                 metadata={
                     "method": method,
                     "status_code": response.status_code,
@@ -108,7 +111,7 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
                 status="failed",
                 route=route,
                 transport="http",
-                **request_fields,
+                request=request_fields,
                 metadata={
                     "method": method,
                 },
