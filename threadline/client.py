@@ -4,7 +4,7 @@ from uuid import uuid4
 from .config import Settings
 from .context import get_correlation_id, get_flow_id
 from .emitter import Emitter
-from .models import EventErrorInfo, HttpRequestEventFields, ThreadlineEvent, SidecarAckResponse, utc_now
+from .models import EventErrorInfo, HttpRequestEventFields, OtelTraceEventFields, ThreadlineEvent, SidecarAckResponse, utc_now
 from threadline.telemetry.otel import ThreadlineTelemetry
 from threadline.tracing.auto_user_code import UserCodeAutoTracer
 
@@ -20,6 +20,12 @@ class Threadline:
         auto_trace_include_paths: list[str] | None = None,
         auto_trace_exclude_paths: list[str] | None = None,
         auto_trace_max_depth: int = 25,
+        otel_enabled: bool = True,
+        otel_setup_provider: bool = False,
+        otel_console_exporter_enabled: bool = False,
+        otel_output_file: str | None = None,
+        auto_trace_enabled: bool = False,
+
     ):
         self.settings = Settings(
             service_name=service_name,
@@ -32,17 +38,22 @@ class Threadline:
         self.telemetry = ThreadlineTelemetry(
             service_name=service_name,
             environment=environment,
+            enabled=otel_enabled,
+            setup_provider=otel_setup_provider,
+            console_exporter_enabled=otel_console_exporter_enabled,
+            otel_output_file=otel_output_file,
         )
         self.telemetry.setup()
-
-        self.auto_tracer = UserCodeAutoTracer(
-            telemetry=self.telemetry,
-            project_root=auto_trace_project_root,
-            include_paths=auto_trace_include_paths,
-            exclude_paths=auto_trace_exclude_paths,
-            max_depth=auto_trace_max_depth,
-        )
-        self.auto_tracer.install()
+        self.auto_tracer = None
+        if auto_trace_enabled:
+            self.auto_tracer = UserCodeAutoTracer(
+                telemetry=self.telemetry,
+                project_root=auto_trace_project_root,
+                include_paths=auto_trace_include_paths,
+                exclude_paths=auto_trace_exclude_paths,
+                max_depth=auto_trace_max_depth,
+            )
+            self.auto_tracer.install()
 
     def emit(
         self,
@@ -54,6 +65,7 @@ class Threadline:
         correlation_id: str | None = None,
         flow_id: str | None = None,
         request: HttpRequestEventFields | None = None,
+        otel: OtelTraceEventFields | None = None,
         metadata: dict[str, Any] | None = None,
         error: EventErrorInfo | None = None,
     ) -> SidecarAckResponse:
@@ -68,6 +80,7 @@ class Threadline:
             status=status,
             correlation_id=correlation_id or get_correlation_id(),
             flow_id=flow_id or get_flow_id(),
+            otel=otel,
             metadata=metadata or {},
             error=error,
             request=request,
@@ -134,7 +147,8 @@ class Threadline:
         )
 
     def close(self) -> None:
-        self.auto_tracer.uninstall()
+        if self.auto_tracer is not None:
+            self.auto_tracer.uninstall()
 
         # keep your existing emitter/session close here
 

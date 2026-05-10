@@ -17,7 +17,11 @@ from ...context import (
     set_correlation_id,
     set_flow_id,
 )
-from ...models import ClientAddress, EventErrorInfo, HttpRequestEventFields
+from ...models import (
+    ClientAddress,
+    EventErrorInfo,
+    HttpRequestEventFields,
+)
 
 
 async def _maybe_json_body(request: Request) -> Any | None:
@@ -59,7 +63,6 @@ def _http_metadata(
     *,
     method: str,
     status_code: int | None = None,
-    otel: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         "method": method,
@@ -67,17 +70,6 @@ def _http_metadata(
 
     if status_code is not None:
         metadata["status_code"] = status_code
-
-    trace_context = threadline.telemetry.get_current_trace_context()
-
-    if trace_context.get("trace_id"):
-        metadata["otel_trace_id"] = trace_context["trace_id"]
-
-    if trace_context.get("span_id"):
-        metadata["otel_span_id"] = trace_context["span_id"]
-
-    if otel is not None:
-        metadata["otel"] = otel
 
     return metadata
 
@@ -128,7 +120,9 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
         flow_token = set_flow_id(flow_id)
 
         # This enables automatic user-code tracing only for this request flow.
-        trace_token = self.threadline.auto_tracer.enable_for_current_flow()
+        trace_token = None
+        if self.threadline.auto_tracer is not None:
+            trace_token = self.threadline.auto_tracer.enable_for_current_flow()
         otel_group_token = self.threadline.telemetry.begin_request_span_group()
 
         route = request.url.path
@@ -150,6 +144,7 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
                 method=method,
                 route=route,
                 url=url,
+                carrier=request.headers,
                 attributes=http_span_attributes,
             ) as span:
                 self.threadline.emit(
@@ -158,6 +153,7 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
                     route=route,
                     transport="http",
                     request=request_fields,
+                    otel=self.threadline.telemetry.get_request_otel_metadata(),
                     metadata=_http_metadata(
                         self.threadline,
                         method=method,
@@ -168,6 +164,10 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
                     response = await call_next(request)
 
                     span.set_attribute("http.response.status_code", response.status_code)
+                    self.threadline.telemetry.mark_http_span_status(
+                        span,
+                        response.status_code,
+                    )
                     completed_span_attributes = dict(http_span_attributes)
                     completed_span_attributes["http.response.status_code"] = (
                         response.status_code
@@ -191,11 +191,11 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
                         route=route,
                         transport="http",
                         request=request_fields,
+                        otel=otel_metadata,
                         metadata=_http_metadata(
                             self.threadline,
                             method=method,
                             status_code=response.status_code,
-                            otel=otel_metadata,
                         ),
                     )
 
@@ -219,10 +219,10 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
                         route=route,
                         transport="http",
                         request=request_fields,
+                        otel=failed_otel_metadata,
                         metadata=_http_metadata(
                             self.threadline,
                             method=method,
-                            otel=failed_otel_metadata,
                         ),
                         error=EventErrorInfo(
                             type=type(exc).__name__,
@@ -233,6 +233,7 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
 
         finally:
             self.threadline.telemetry.end_request_span_group(otel_group_token)
-            self.threadline.auto_tracer.disable_for_current_flow(trace_token)
+            if self.threadline.auto_tracer is not None and trace_token is not None:
+                self.threadline.auto_tracer.disable_for_current_flow(trace_token)
             reset_correlation_id(correlation_token)
             reset_flow_id(flow_token)

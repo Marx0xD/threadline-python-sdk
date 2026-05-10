@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -7,13 +8,16 @@ from time import time_ns
 from typing import Any, Iterator, TextIO
 
 from opentelemetry import trace
+from opentelemetry.propagate import extract
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
-from opentelemetry.trace import Span, SpanKind, Status, StatusCode
+from opentelemetry.trace import INVALID_SPAN, Span, SpanKind, Status, StatusCode
+
+from threadline.models import OtelSpanEventFields, OtelTraceEventFields
 
 
-_request_otel_spans: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+_request_otel_spans: ContextVar[list[OtelSpanEventFields] | None] = ContextVar(
     "threadline_request_otel_spans",
     default=None,
 )
@@ -23,17 +27,21 @@ class ThreadlineTelemetry:
     def __init__(
         self,
         *,
+        enabled: bool = True,
+        setup_provider: bool = False,
         service_name: str,
         environment: str,
         sdk_name: str = "threadline-python-sdk",
         sdk_version: str = "0.1.0",
-        console_exporter_enabled: bool = True,
-        otel_output_file: str | None = "threadline-otel-spans.jsonl",
+        console_exporter_enabled: bool = False,
+        otel_output_file: str | None = None,
     ):
         self.service_name = service_name
         self.environment = environment
         self.sdk_name = sdk_name
         self.sdk_version = sdk_version
+        self.enabled = enabled
+        self.setup_provider = setup_provider
         self.console_exporter_enabled = console_exporter_enabled
         self.otel_output_file = otel_output_file
 
@@ -43,12 +51,25 @@ class ThreadlineTelemetry:
         self._otel_file_handle: TextIO | None = None
 
     def begin_request_span_group(self):
+        if not self.enabled:
+            return None
+
         return _request_otel_spans.set([])
 
     def end_request_span_group(self, token) -> None:
+        if token is None:
+            return
+
         _request_otel_spans.reset(token)
 
     def setup(self) -> None:
+        if not self.enabled:
+            return
+
+        if not self.setup_provider:
+            self.tracer = trace.get_tracer(self.sdk_name, self.sdk_version)
+            return
+
         resource = Resource.create(
             {
                 "service.name": self.service_name,
@@ -87,14 +108,21 @@ class ThreadlineTelemetry:
         method: str,
         route: str,
         url: str,
+        carrier: Mapping[str, str] | None = None,
         attributes: dict[str, Any] | None = None,
     ) -> Iterator[Span]:
+        if not self.enabled:
+            yield INVALID_SPAN
+            return
+
         attrs = {
             "http.request.method": method,
             "http.route": route,
             "url.full": url,
             "threadline.span.kind": "http.server",
         }
+
+        context = extract(carrier) if carrier is not None else None
 
         if attributes:
             attrs.update(attributes)
@@ -104,6 +132,7 @@ class ThreadlineTelemetry:
             span_name,
             kind=SpanKind.SERVER,
             attributes=attrs,
+            context=context,
         ) as span:
             yield span
 
@@ -117,6 +146,10 @@ class ThreadlineTelemetry:
         function_name: str,
         module_name: str,
     ) -> Iterator[Span]:
+        if not self.enabled:
+            yield INVALID_SPAN
+            return
+
         attrs = {
             "threadline.span.kind": "user.function",
             "code.filepath": file_path,
@@ -155,28 +188,35 @@ class ThreadlineTelemetry:
         request_span_attributes: dict[str, Any] | None = None,
         request_span_start_time_ns: int | None = None,
         request_span_end_time_ns: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> OtelTraceEventFields | None:
+        if not self.enabled:
+            return None
+
         trace_context = self.get_current_trace_context()
         spans = _request_otel_spans.get() or []
-        metadata: dict[str, Any] = {
-            "trace_id": trace_context["trace_id"],
-            "span_id": trace_context["span_id"],
-            "spans": list(spans),
-        }
+        request_span_snapshot: OtelSpanEventFields | None = None
 
         if request_span is not None:
-            metadata["request_span"] = self._span_snapshot(
+            request_span_snapshot = self._span_snapshot(
                 span=request_span,
                 name=request_span_name,
                 kind="SERVER",
                 attributes=request_span_attributes or {},
                 start_time_ns=request_span_start_time_ns,
                 end_time_ns=request_span_end_time_ns,
+                parent_span_id=self._parent_span_id(request_span),
             )
 
-        return metadata
+        return OtelTraceEventFields(
+            trace_id=trace_context["trace_id"],
+            spans=list(spans),
+            request_span=request_span_snapshot,
+        )
 
     def get_current_trace_context(self) -> dict[str, str | None]:
+        if not self.enabled:
+            return {"trace_id": None, "span_id": None}
+
         span = trace.get_current_span()
         span_context = span.get_span_context()
 
@@ -189,16 +229,40 @@ class ThreadlineTelemetry:
         }
 
     def mark_span_error(self, span: Span, exc: Exception) -> None:
+        if not self.enabled:
+            return
+
         span.record_exception(exc)
         span.set_status(Status(StatusCode.ERROR, str(exc)))
 
+    def mark_http_span_status(self, span: Span, status_code: int) -> None:
+        if not self.enabled:
+            return
+
+        if status_code >= 500:
+            span.set_status(Status(StatusCode.ERROR, f"HTTP {status_code}"))
+
     def _current_span_id(self) -> str | None:
+        if not self.enabled:
+            return None
+
         span_context = trace.get_current_span().get_span_context()
 
         if not span_context or not span_context.is_valid:
             return None
 
         return format(span_context.span_id, "016x")
+
+    def _parent_span_id(self, span: Span) -> str | None:
+        if not self.enabled:
+            return None
+
+        parent_context = getattr(span, "parent", None)
+
+        if not parent_context or not parent_context.is_valid:
+            return None
+
+        return format(parent_context.span_id, "016x")
 
     def _record_request_span(
         self,
@@ -211,6 +275,9 @@ class ThreadlineTelemetry:
         end_time_ns: int,
         parent_span_id: str | None,
     ) -> None:
+        if not self.enabled:
+            return
+
         spans = _request_otel_spans.get()
 
         if spans is None:
@@ -238,39 +305,39 @@ class ThreadlineTelemetry:
         start_time_ns: int | None = None,
         end_time_ns: int | None = None,
         parent_span_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> OtelSpanEventFields:
         span_context = span.get_span_context()
         status = getattr(span, "status", None)
         status_code = getattr(getattr(status, "status_code", None), "name", None)
         status_description = getattr(status, "description", None)
 
-        snapshot: dict[str, Any] = {
-            "name": name,
-            "trace_id": (
+        snapshot = OtelSpanEventFields(
+            name=name,
+            trace_id=(
                 format(span_context.trace_id, "032x")
                 if span_context and span_context.is_valid
                 else None
             ),
-            "span_id": (
+            span_id=(
                 format(span_context.span_id, "016x")
                 if span_context and span_context.is_valid
                 else None
             ),
-            "parent_span_id": parent_span_id,
-            "kind": kind,
-            "status_code": status_code,
-            "status_description": status_description,
-            "attributes": attributes,
-        }
+            parent_span_id=parent_span_id,
+            kind=kind,
+            status_code=status_code,
+            status_description=status_description,
+            attributes=attributes,
+        )
 
         if start_time_ns is not None:
-            snapshot["start_time_unix_nano"] = start_time_ns
+            snapshot.start_time_unix_nano = start_time_ns
 
         if end_time_ns is not None:
-            snapshot["end_time_unix_nano"] = end_time_ns
+            snapshot.end_time_unix_nano = end_time_ns
 
         if start_time_ns is not None and end_time_ns is not None:
-            snapshot["duration_ms"] = (end_time_ns - start_time_ns) / 1_000_000
+            snapshot.duration_ms = (end_time_ns - start_time_ns) / 1_000_000
 
         return snapshot
 
