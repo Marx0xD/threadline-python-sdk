@@ -62,6 +62,12 @@ class ThreadlineTelemetry:
 
         _request_otel_spans.reset(token)
 
+    def get_current_request_spans(self) -> list[OtelSpanEventFields] | None:
+        if not self.enabled:
+            return None
+
+        return _request_otel_spans.get()
+
     def setup(self) -> None:
         if not self.enabled:
             return
@@ -145,6 +151,9 @@ class ThreadlineTelemetry:
         line_number: int,
         function_name: str,
         module_name: str,
+        operation_id: str,
+        parent_operation_id: str | None = None,
+        request_spans: list[OtelSpanEventFields] | None = None,
     ) -> Iterator[Span]:
         if not self.enabled:
             yield INVALID_SPAN
@@ -157,9 +166,16 @@ class ThreadlineTelemetry:
             "code.function": function_name,
             "code.module": module_name,
             "threadline.auto_trace": True,
+            "threadline.operation_id": operation_id,
         }
+        if parent_operation_id is not None:
+            attrs["threadline.parent_operation_id"] = parent_operation_id
+
         start_time_ns = time_ns()
         parent_span_id = self._current_span_id()
+
+        if request_spans is None:
+            request_spans = _request_otel_spans.get()
 
         with self.tracer.start_as_current_span(
             name,
@@ -171,6 +187,7 @@ class ThreadlineTelemetry:
             finally:
                 end_time_ns = time_ns()
                 self._record_request_span(
+                    operation_id=operation_id,
                     span=span,
                     name=name,
                     kind="INTERNAL",
@@ -178,6 +195,8 @@ class ThreadlineTelemetry:
                     start_time_ns=start_time_ns,
                     end_time_ns=end_time_ns,
                     parent_span_id=parent_span_id,
+                    parent_operation_id=parent_operation_id,
+                    request_spans=request_spans,
                 )
 
     def get_request_otel_metadata(
@@ -188,6 +207,8 @@ class ThreadlineTelemetry:
         request_span_attributes: dict[str, Any] | None = None,
         request_span_start_time_ns: int | None = None,
         request_span_end_time_ns: int | None = None,
+        operation_id: str | None = None,
+        parent_operation_id: str | None = None,
     ) -> OtelTraceEventFields | None:
         if not self.enabled:
             return None
@@ -200,11 +221,13 @@ class ThreadlineTelemetry:
             request_span_snapshot = self._span_snapshot(
                 span=request_span,
                 name=request_span_name,
+                operation_id=operation_id,
                 kind="SERVER",
                 attributes=request_span_attributes or {},
                 start_time_ns=request_span_start_time_ns,
                 end_time_ns=request_span_end_time_ns,
                 parent_span_id=self._parent_span_id(request_span),
+                parent_operation_id=parent_operation_id,
             )
 
         return OtelTraceEventFields(
@@ -274,17 +297,19 @@ class ThreadlineTelemetry:
         start_time_ns: int,
         end_time_ns: int,
         parent_span_id: str | None,
+        operation_id: str,
+        parent_operation_id: str | None = None,
+        request_spans: list[OtelSpanEventFields] | None = None,
     ) -> None:
         if not self.enabled:
             return
 
-        spans = _request_otel_spans.get()
-
-        if spans is None:
+        if request_spans is None:
             return
 
-        spans.append(
+        request_spans.append(
             self._span_snapshot(
+                operation_id=operation_id,
                 span=span,
                 name=name,
                 kind=kind,
@@ -292,6 +317,7 @@ class ThreadlineTelemetry:
                 start_time_ns=start_time_ns,
                 end_time_ns=end_time_ns,
                 parent_span_id=parent_span_id,
+                parent_operation_id=parent_operation_id,
             )
         )
 
@@ -305,6 +331,8 @@ class ThreadlineTelemetry:
         start_time_ns: int | None = None,
         end_time_ns: int | None = None,
         parent_span_id: str | None = None,
+        operation_id: str | None = None,
+        parent_operation_id: str | None = None,
     ) -> OtelSpanEventFields:
         span_context = span.get_span_context()
         status = getattr(span, "status", None)
@@ -328,6 +356,8 @@ class ThreadlineTelemetry:
             status_code=status_code,
             status_description=status_description,
             attributes=attributes,
+            operation_id=operation_id,
+            parent_operation_id=parent_operation_id,
         )
 
         if start_time_ns is not None:

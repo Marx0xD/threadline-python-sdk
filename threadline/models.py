@@ -39,6 +39,8 @@ class OtelSpanEventFields(BaseModel):
     start_time_unix_nano: int | None = None
     end_time_unix_nano: int | None = None
     duration_ms: float | None = None
+    operation_id: str | None = None
+    parent_operation_id: str | None = None
 
 
 class OtelTraceEventFields(BaseModel):
@@ -62,6 +64,10 @@ class ThreadlineEvent(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     error: EventErrorInfo | None = None
     request: HttpRequestEventFields | None = None
+    parent_flow_id: str | None = None
+    operation_id: str | None = None
+    parent_operation_id: str | None = None
+
 
 class EventBatchRequest(BaseModel):
     sdk_name: str = "threadline-python-sdk"

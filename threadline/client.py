@@ -1,12 +1,23 @@
 from typing import Any
 from uuid import uuid4
 
+from threadline.instrumentations.base import InstrumentationBase
+from threadline.instrumentations.utils.install_instrumentation import install_instrumentations
 from .config import Settings
-from .context import get_correlation_id, get_flow_id
+from .context import (
+    get_correlation_id,
+    get_flow_id,
+    get_operation_id,
+    get_parent_flow_id,
+    get_parent_operation_id,
+)
 from .emitter import Emitter
 from .models import EventErrorInfo, HttpRequestEventFields, OtelTraceEventFields, ThreadlineEvent, SidecarAckResponse, utc_now
 from threadline.telemetry.otel import ThreadlineTelemetry
 from threadline.tracing.auto_user_code import UserCodeAutoTracer
+
+_UNSET = object()
+
 
 class Threadline:
     def __init__(
@@ -25,6 +36,7 @@ class Threadline:
         otel_console_exporter_enabled: bool = False,
         otel_output_file: str | None = None,
         auto_trace_enabled: bool = False,
+        instrumentations: list[str] | None = None,
 
     ):
         self.settings = Settings(
@@ -54,6 +66,10 @@ class Threadline:
                 max_depth=auto_trace_max_depth,
             )
             self.auto_tracer.install()
+        self.instrumentations = instrumentations or []
+        self.installed_instrumentations: dict[str, InstrumentationBase] = (
+            install_instrumentations(self.instrumentations)
+        )
 
     def emit(
         self,
@@ -64,11 +80,20 @@ class Threadline:
         transport: str | None = None,
         correlation_id: str | None = None,
         flow_id: str | None = None,
+        parent_flow_id: str | None = None,
         request: HttpRequestEventFields | None = None,
         otel: OtelTraceEventFields | None = None,
         metadata: dict[str, Any] | None = None,
         error: EventErrorInfo | None = None,
+        operation_id: str | None = None,
+        parent_operation_id: str | None | object = _UNSET,
     ) -> SidecarAckResponse:
+        resolved_operation_id = operation_id or f"op_{uuid4().hex}"
+        resolved_parent_operation_id = (
+            get_operation_id() or get_parent_operation_id()
+            if parent_operation_id is _UNSET
+            else parent_operation_id
+        )
         event = ThreadlineEvent(
             event_id=f"evt_{uuid4().hex}",
             timestamp=utc_now(),
@@ -84,6 +109,9 @@ class Threadline:
             metadata=metadata or {},
             error=error,
             request=request,
+            parent_flow_id=parent_flow_id or get_parent_flow_id(),
+            operation_id=resolved_operation_id,
+            parent_operation_id=resolved_parent_operation_id,
         )
         return self.emitter.emit(event)
 
@@ -95,9 +123,12 @@ class Threadline:
         transport: str | None = None,
         correlation_id: str | None = None,
         flow_id: str | None = None,
+        parent_flow_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         error: EventErrorInfo | None = None,
         status: str = "completed",
+        operation_id: str | None = None,
+        parent_operation_id: str | None | object = _UNSET,
     ) -> SidecarAckResponse:
         return self.emit(
             event_kind=name,
@@ -106,6 +137,9 @@ class Threadline:
             transport=transport,
             correlation_id=correlation_id,
             flow_id=flow_id,
+            parent_flow_id=parent_flow_id,
+            operation_id=operation_id,
+            parent_operation_id=parent_operation_id,
             metadata=metadata,
             error=error,
         )
@@ -121,9 +155,12 @@ class Threadline:
         transport: str | None = None,
         correlation_id: str | None = None,
         flow_id: str | None = None,
+        parent_flow_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         error: EventErrorInfo | None = None,
         status: str = "completed",
+        operation_id: str | None = None,
+        parent_operation_id: str | None | object = _UNSET,
     ) -> SidecarAckResponse:
         payload = dict(metadata or {})
         payload.update(
@@ -142,6 +179,9 @@ class Threadline:
             transport=transport,
             correlation_id=correlation_id,
             flow_id=flow_id,
+            parent_flow_id=parent_flow_id,
+            operation_id=operation_id,
+            parent_operation_id=parent_operation_id,
             metadata=payload,
             error=error,
         )
@@ -151,6 +191,8 @@ class Threadline:
             self.auto_tracer.uninstall()
 
         # keep your existing emitter/session close here
-
+        if self.installed_instrumentations and len(self.installed_instrumentations) > 0:
+            for instrumentation in reversed(self.installed_instrumentations.values()):
+                instrumentation.uninstall()
         self.telemetry.shutdown()
         self.emitter.close()
