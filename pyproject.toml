@@ -17,6 +17,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+db = []
+sql = []
 fastapi = [
     "fastapi>=0.110.0",
     "opentelemetry-api>=1.41.0",
@@ -35,6 +37,7 @@ sqlalchemy = [
     "sqlalchemy>=2.0.0",
     "opentelemetry-instrumentation-sqlalchemy>=0.62b0"
 ]
+nosql = []
 
 [tool.setuptools.packages.find]
 where = ["."]

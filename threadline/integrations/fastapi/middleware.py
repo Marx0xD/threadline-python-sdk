@@ -8,6 +8,12 @@ from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from threadline.integrations.db.config import DatabaseTelemetryConfig
+from threadline.integrations.db.context import (
+    finish_database_collection,
+    start_database_collection,
+)
+from threadline.integrations.db.models import DatabaseEventKind, DatabaseTelemetry
 from threadline.integrations.utils.get_expected_body_schema import get_expected_body_schema
 
 from ...client import Threadline
@@ -116,6 +122,34 @@ def _http_span_attributes(
     return attributes
 
 
+def _emit_db_summary(
+    threadline: Threadline,
+    *,
+    db_token,
+    route: str,
+    transport: str,
+    database_config: DatabaseTelemetryConfig,
+    operation_id: str,
+    parent_operation_id: str | None,
+) -> None:
+    summary = finish_database_collection(db_token)
+    if summary is None or summary.query_count == 0:
+        return
+
+    threadline.emit(
+        event_kind=DatabaseEventKind.SUMMARY_COMPLETED.value,
+        status="completed",
+        operation_id=operation_id,
+        parent_operation_id=parent_operation_id,
+        route=route,
+        transport=transport,
+        database=DatabaseTelemetry(
+            mode=database_config.mode,
+            summary=summary,
+        ),
+    )
+
+
 class ThreadlineMiddleware(BaseHTTPMiddleware):
     def __init__(
         self,
@@ -124,12 +158,14 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
         correlation_header: str = "X-Correlation-ID",
         parent_flow_header: str = "X-Parent-Flow-ID",
         parent_operation_header: str = "X-Parent-Operation-ID",
+        database_telemetry_config: DatabaseTelemetryConfig | None = None,
     ):
         super().__init__(app)
         self.threadline = threadline
         self.correlation_header = correlation_header
         self.parent_flow_header = parent_flow_header
         self.parent_operation_header = parent_operation_header
+        self.database_telemetry_config = database_telemetry_config
 
     async def dispatch(self, request: Request, call_next) -> Response:
         raw_payload_data = await _maybe_json_body(request)
@@ -150,6 +186,14 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
         if self.threadline.auto_tracer is not None:
             trace_token = self.threadline.auto_tracer.enable_for_current_flow()
         otel_group_token = self.threadline.telemetry.begin_request_span_group()
+        db_collection_token = None
+        if (
+            self.database_telemetry_config is not None
+            and self.database_telemetry_config.enabled
+        ):
+            db_collection_token = start_database_collection(
+                self.database_telemetry_config
+            )
 
         route = request.url.path
         method = request.method
@@ -233,6 +277,17 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
                             status_code=response.status_code,
                         ),
                     )
+                    if db_collection_token is not None:
+                        _emit_db_summary(
+                            self.threadline,
+                            db_token=db_collection_token,
+                            route=route,
+                            transport="http",
+                            database_config=self.database_telemetry_config,
+                            operation_id=operation_id,
+                            parent_operation_id=parent_operation_id,
+                        )
+                        db_collection_token = None
 
                     response.headers[self.correlation_header] = correlation_id
                     return response
@@ -268,9 +323,22 @@ class ThreadlineMiddleware(BaseHTTPMiddleware):
                             message=str(exc),
                         ),
                     )
+                    if db_collection_token is not None:
+                        _emit_db_summary(
+                            self.threadline,
+                            db_token=db_collection_token,
+                            route=route,
+                            transport="http",
+                            database_config=self.database_telemetry_config,
+                            operation_id=operation_id,
+                            parent_operation_id=parent_operation_id,
+                        )
+                        db_collection_token = None
                     raise
 
         finally:
+            if db_collection_token is not None:
+                finish_database_collection(db_collection_token)
             self.threadline.telemetry.end_request_span_group(otel_group_token)
             if self.threadline.auto_tracer is not None and trace_token is not None:
                 self.threadline.auto_tracer.disable_for_current_flow(trace_token)

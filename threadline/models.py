@@ -2,6 +2,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 
+from threadline.integrations.db.models import DatabaseTelemetry
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -55,6 +57,7 @@ class ThreadlineEvent(BaseModel):
     service_name: str
     environment: str
     otel: OtelTraceEventFields | None = None
+    database: DatabaseTelemetry | None = None
     route: str | None = None
     transport: str | None = None
     event_kind: str

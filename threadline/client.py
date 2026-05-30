@@ -13,6 +13,7 @@ from .context import (
 )
 from .emitter import Emitter
 from .models import EventErrorInfo, HttpRequestEventFields, OtelTraceEventFields, ThreadlineEvent, SidecarAckResponse, utc_now
+from threadline.integrations.db.models import DatabaseTelemetry
 from threadline.telemetry.otel import ThreadlineTelemetry
 from threadline.tracing.auto_user_code import UserCodeAutoTracer
 
@@ -83,6 +84,7 @@ class Threadline:
         parent_flow_id: str | None = None,
         request: HttpRequestEventFields | None = None,
         otel: OtelTraceEventFields | None = None,
+        database: DatabaseTelemetry | None = None,
         metadata: dict[str, Any] | None = None,
         error: EventErrorInfo | None = None,
         operation_id: str | None = None,
@@ -106,6 +108,7 @@ class Threadline:
             correlation_id=correlation_id or get_correlation_id(),
             flow_id=flow_id or get_flow_id(),
             otel=otel,
+            database=database,
             metadata=metadata or {},
             error=error,
             request=request,

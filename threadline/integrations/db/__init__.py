@@ -1,3 +1,7 @@
+from threadline.integrations.db.base import (
+    OptionalDatabaseDependencyError,
+    missing_optional_dependency_message,
+)
 from threadline.integrations.db.config import (
     DatabaseTelemetryConfig,
     DatabaseTelemetryMode,
@@ -20,6 +24,8 @@ from threadline.integrations.db.models import (
 )
 
 __all__ = [
+    "OptionalDatabaseDependencyError",
+    "missing_optional_dependency_message",
     "DatabaseTelemetryConfig",
     "DatabaseTelemetryMode",
     "DATABASE_TELEMETRY_MODE_POLICIES",
