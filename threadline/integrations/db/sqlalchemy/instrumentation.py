@@ -149,11 +149,13 @@ class ThreadlineSqlAlchemyInstrumentation:
         return (time.perf_counter_ns() - start_ns) / 1_000_000
 
     def _dialect_name(self, conn: Any) -> str | None:
-        dialect = getattr(conn, "dialect", None)
+        engine = conn.engine if hasattr(conn, "engine") else conn
+        dialect = getattr(engine, "dialect", None)
         return getattr(dialect, "name", None)
 
     def _dialect_driver(self, conn: Any) -> str | None:
-        dialect = getattr(conn, "dialect", None)
+        engine = conn.engine if hasattr(conn, "engine") else conn
+        dialect = getattr(engine, "dialect", None)
         return getattr(dialect, "driver", None)
 
     def _executemany_from_context(self, context: Any) -> bool:
