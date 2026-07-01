@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import inspect
 import sysconfig
 import sys
 import threading
@@ -8,9 +9,15 @@ from contextvars import ContextVar
 from pathlib import Path
 from types import FrameType
 from typing import Any
+from uuid import uuid4
 
+from threadline.context import get_operation_id, reset_operation_id, set_operation_id
 from threadline.telemetry.otel import ThreadlineTelemetry
 
+
+_RESUMABLE_FRAME_FLAGS = (
+    inspect.CO_COROUTINE | inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
+)
 
 _auto_trace_enabled: ContextVar[bool] = ContextVar(
     "threadline_auto_trace_enabled",
@@ -64,6 +71,7 @@ class UserCodeAutoTracer:
         self.max_depth = max_depth
         self._installed = False
         self._active_spans: dict[int, Any] = {}
+        self._frame_request_spans: dict[int, Any] = {}
         self._threadline_root = self._normalize_path(
             str(Path(__file__).resolve().parents[1])
         )
@@ -184,10 +192,26 @@ class UserCodeAutoTracer:
         function_name = frame.f_code.co_name
         return f"{module_name}.{function_name}"
 
+    def _is_resumable_frame(self, frame: FrameType) -> bool:
+        return bool(frame.f_code.co_flags & _RESUMABLE_FRAME_FLAGS)
+
+    def _request_spans_for_frame(self, frame: FrameType):
+        frame_id = id(frame)
+
+        if frame_id not in self._frame_request_spans:
+            self._frame_request_spans[frame_id] = (
+                self.telemetry.get_current_request_spans()
+            )
+
+        return self._frame_request_spans[frame_id]
+
     def _start_span_for_frame(self, frame: FrameType) -> None:
         span_name = self._span_name_for_frame(frame)
         module_name = frame.f_globals.get("__name__", "unknown")
         function_name = frame.f_code.co_name
+        operation_id = f"op_{uuid4().hex}"
+        parent_operation_id = get_operation_id()
+        request_spans = self._request_spans_for_frame(frame)
 
         span_cm = self.telemetry.start_user_function_span(
             name=span_name,
@@ -195,13 +219,18 @@ class UserCodeAutoTracer:
             line_number=frame.f_code.co_firstlineno,
             function_name=function_name,
             module_name=module_name,
+            operation_id=operation_id,
+            parent_operation_id=parent_operation_id,
+            request_spans=request_spans,
         )
 
         span = span_cm.__enter__()
+        operation_token = set_operation_id(operation_id)
         self._active_spans[id(frame)] = {
             "cm": span_cm,
             "span": span,
             "exc": None,
+            "operation_token": operation_token,
         }
 
     def _finish_span_for_frame(self, frame: FrameType) -> None:
@@ -212,10 +241,16 @@ class UserCodeAutoTracer:
 
         exc_info = active.get("exc")
 
-        if exc_info:
-            active["cm"].__exit__(*exc_info)
-        else:
-            active["cm"].__exit__(None, None, None)
+        try:
+            if exc_info:
+                active["cm"].__exit__(*exc_info)
+            else:
+                active["cm"].__exit__(None, None, None)
+        finally:
+            reset_operation_id(active["operation_token"])
+
+        if active.get("final_return") or not self._is_resumable_frame(frame):
+            self._frame_request_spans.pop(id(frame), None)
 
         depth = _auto_trace_depth.get()
         if depth > 0:
@@ -244,7 +279,12 @@ class UserCodeAutoTracer:
             active = self._active_spans.get(id(frame))
             if active:
                 exc_type, exc_value, traceback = arg
-                if isinstance(exc_value, Exception):
+                if (
+                    exc_type in (StopIteration, StopAsyncIteration)
+                    and self._is_resumable_frame(frame)
+                ):
+                    active["final_return"] = True
+                elif isinstance(exc_value, Exception):
                     self.telemetry.mark_span_error(active["span"], exc_value)
                     active["exc"] = (exc_type, exc_value, traceback)
 

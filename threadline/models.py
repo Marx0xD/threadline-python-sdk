@@ -2,6 +2,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 
+from threadline.integrations.db.models import DatabaseTelemetry
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -27,11 +29,35 @@ class HttpRequestEventFields(BaseModel):
     client_address: ClientAddress | None = None
 
 
+class OtelSpanEventFields(BaseModel):
+    name: str | None = None
+    trace_id: str | None = None
+    span_id: str | None = None
+    parent_span_id: str | None = None
+    kind: str | None = None
+    status_code: str | None = None
+    status_description: str | None = None
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    start_time_unix_nano: int | None = None
+    end_time_unix_nano: int | None = None
+    duration_ms: float | None = None
+    operation_id: str | None = None
+    parent_operation_id: str | None = None
+
+
+class OtelTraceEventFields(BaseModel):
+    trace_id: str | None = None
+    spans: list[OtelSpanEventFields] = Field(default_factory=list)
+    request_span: OtelSpanEventFields | None = None
+
+
 class ThreadlineEvent(BaseModel):
     event_id: str
     timestamp: datetime
     service_name: str
     environment: str
+    otel: OtelTraceEventFields | None = None
+    database: DatabaseTelemetry | None = None
     route: str | None = None
     transport: str | None = None
     event_kind: str
@@ -41,6 +67,10 @@ class ThreadlineEvent(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     error: EventErrorInfo | None = None
     request: HttpRequestEventFields | None = None
+    parent_flow_id: str | None = None
+    operation_id: str | None = None
+    parent_operation_id: str | None = None
+
 
 class EventBatchRequest(BaseModel):
     sdk_name: str = "threadline-python-sdk"
