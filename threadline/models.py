@@ -1,6 +1,8 @@
-from typing import Any
-from pydantic import BaseModel, Field
 from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID
+
+from pydantic import BaseModel, Field, field_validator
 
 from threadline.integrations.db.models import DatabaseTelemetry
 
@@ -8,15 +10,18 @@ from threadline.integrations.db.models import DatabaseTelemetry
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
+
 class ClientAddress(BaseModel):
     host: str
     port: int
+
 
 class EventErrorInfo(BaseModel):
     type: str = Field()
     message: str = Field()
     code: str | None = Field(default=None)
     stack: str | None = Field(default=None)
+
 
 class HttpRequestEventFields(BaseModel):
     method: str | None = None
@@ -70,12 +75,22 @@ class ThreadlineEvent(BaseModel):
     parent_flow_id: str | None = None
     operation_id: str | None = None
     parent_operation_id: str | None = None
+    source_version_key: UUID | None = None
 
 
 class EventBatchRequest(BaseModel):
     sdk_name: str = "threadline-python-sdk"
     sdk_version: str = "0.1.0"
+    project_key: str = Field(..., min_length=1)
     events: list[ThreadlineEvent] = Field(default_factory=list)
+
+    @field_validator("project_key")
+    @classmethod
+    def strip_and_validate_project_key(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        return value
 
 
 class SidecarAckResponse(BaseModel):

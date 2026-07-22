@@ -2,7 +2,14 @@ from typing import Any
 from uuid import uuid4
 
 from threadline.instrumentations.base import InstrumentationBase
-from threadline.instrumentations.utils.install_instrumentation import install_instrumentations
+from threadline.instrumentations.utils.install_instrumentation import (
+    install_instrumentations,
+)
+from threadline.integrations.db.models import DatabaseTelemetry
+from threadline.source_version_provider import SourceVersionProvider
+from threadline.telemetry.otel import ThreadlineTelemetry
+from threadline.tracing.auto_user_code import UserCodeAutoTracer
+
 from .config import Settings
 from .context import (
     get_correlation_id,
@@ -12,10 +19,14 @@ from .context import (
     get_parent_operation_id,
 )
 from .emitter import Emitter
-from .models import EventErrorInfo, HttpRequestEventFields, OtelTraceEventFields, ThreadlineEvent, SidecarAckResponse, utc_now
-from threadline.integrations.db.models import DatabaseTelemetry
-from threadline.telemetry.otel import ThreadlineTelemetry
-from threadline.tracing.auto_user_code import UserCodeAutoTracer
+from .models import (
+    EventErrorInfo,
+    HttpRequestEventFields,
+    OtelTraceEventFields,
+    SidecarAckResponse,
+    ThreadlineEvent,
+    utc_now,
+)
 
 _UNSET = object()
 
@@ -26,6 +37,7 @@ class Threadline:
         service_name: str,
         environment: str,
         sidecar_url: str,
+        project_key: str,
         timeout_seconds: float = 2.0,
         enabled: bool = True,
         auto_trace_project_root: str | None = None,
@@ -38,7 +50,6 @@ class Threadline:
         otel_output_file: str | None = None,
         auto_trace_enabled: bool = False,
         instrumentations: list[str] | None = None,
-
     ):
         self.settings = Settings(
             service_name=service_name,
@@ -46,7 +57,9 @@ class Threadline:
             sidecar_url=sidecar_url,
             timeout_seconds=timeout_seconds,
             enabled=enabled,
+            project_key=project_key,
         )
+        self.source_version_provider = SourceVersionProvider()
         self.emitter = Emitter(self.settings)
         self.telemetry = ThreadlineTelemetry(
             service_name=service_name,
@@ -96,6 +109,7 @@ class Threadline:
             if parent_operation_id is _UNSET
             else parent_operation_id
         )
+        current_key = self.source_version_provider.get_current_key()
         event = ThreadlineEvent(
             event_id=f"evt_{uuid4().hex}",
             timestamp=utc_now(),
@@ -115,6 +129,7 @@ class Threadline:
             parent_flow_id=parent_flow_id or get_parent_flow_id(),
             operation_id=resolved_operation_id,
             parent_operation_id=resolved_parent_operation_id,
+            source_version_key=current_key,
         )
         return self.emitter.emit(event)
 

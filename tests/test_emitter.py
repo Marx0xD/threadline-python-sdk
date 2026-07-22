@@ -25,6 +25,7 @@ def _settings(*, enabled: bool = True) -> Settings:
         environment="test",
         sidecar_url="http://localhost:9999",
         enabled=enabled,
+        project_key="project_test",
     )
 
 
@@ -55,6 +56,7 @@ def test_emit_posts_event_batch_to_backend():
     assert ack.accepted is True
     assert ack.received_count == 1
     assert fake_client.requests[0]["url"] == "http://localhost:9999/api/v1/ingest/"
+    assert fake_client.requests[0]["json"]["project_key"] == "project_test"
     assert fake_client.requests[0]["json"]["events"][0]["event_id"] == "evt_test"
 
 

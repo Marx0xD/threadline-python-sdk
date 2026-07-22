@@ -55,9 +55,12 @@ class Emitter:
             )
 
         if isinstance(event, ThreadlineEvent):
-            batch = EventBatchRequest(events=[event])
+            batch = EventBatchRequest(
+                project_key=self.settings.project_key,
+                events=[event],
+            )
         else:
-            batch = event
+            batch = event.model_copy(update={"project_key": self.settings.project_key})
 
         return self.dispatch_telemetry(batch)
 

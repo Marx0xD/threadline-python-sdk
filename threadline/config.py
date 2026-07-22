@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     sidecar_url: HttpUrl
     timeout_seconds: float = Field(default=2.0, gt=0)
     enabled: bool = True
+    project_key: str = Field(..., min_length=1)
 
     model_config = SettingsConfigDict(
         env_prefix="THREADLINE_",
@@ -15,7 +16,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("service_name", "environment")
+    @field_validator("service_name", "environment", "project_key")
     @classmethod
     def strip_and_validate_non_empty(cls, value: str) -> str:
         value = value.strip()
