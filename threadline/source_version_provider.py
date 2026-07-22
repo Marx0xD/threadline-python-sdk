@@ -10,15 +10,15 @@ def find_source_state_path(
 ) -> Path | None:
     try:
         current = (start if start is not None else Path.cwd()).resolve()
+
+        for directory in (current, *current.parents):
+            candidate = directory / SOURCE_STATE_RELATIVE_PATH
+
+            if candidate.is_file():
+                return candidate
+
     except OSError:
         return None
-
-    for directory in (current, *current.parents):
-        candidate = directory / SOURCE_STATE_RELATIVE_PATH
-
-        if candidate.is_file():
-            return candidate
-
     return None
 
 

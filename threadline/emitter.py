@@ -1,8 +1,9 @@
 import json
+
 import httpx
 
 from .config import Settings
-from .models import EventBatchRequest, ThreadlineEvent, SidecarAckResponse
+from .models import EventBatchRequest, SidecarAckResponse, ThreadlineEvent
 
 
 class Emitter:
@@ -11,9 +12,6 @@ class Emitter:
         self.client = httpx.Client(timeout=self.settings.timeout_seconds)
 
     def dispatch_telemetry(self, batch: EventBatchRequest) -> SidecarAckResponse:
-        print(
-            f"[threadline] dispatching telemetry event batch - {batch.model_dump_json(indent=2)}"
-        )
 
         try:
             response = self.client.post(

@@ -1,5 +1,5 @@
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from threadline.instrumentations.base import InstrumentationBase
 from threadline.instrumentations.utils.install_instrumentation import (
@@ -85,6 +85,12 @@ class Threadline:
             install_instrumentations(self.instrumentations)
         )
 
+    def _get_source_version_key(self) -> UUID | None:
+        try:
+            return self.source_version_provider.get_current_key()
+        except Exception:
+            return None
+
     def emit(
         self,
         event_kind: str,
@@ -129,7 +135,7 @@ class Threadline:
             parent_flow_id=parent_flow_id or get_parent_flow_id(),
             operation_id=resolved_operation_id,
             parent_operation_id=resolved_parent_operation_id,
-            source_version_key=current_key,
+            source_version_key=self._get_source_version_key(),
         )
         return self.emitter.emit(event)
 
