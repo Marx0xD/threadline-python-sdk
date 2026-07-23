@@ -115,7 +115,7 @@ class Threadline:
             if parent_operation_id is _UNSET
             else parent_operation_id
         )
-        current_key = self.source_version_provider.get_current_key()
+        current_key = self._get_source_version_key()
         event = ThreadlineEvent(
             event_id=f"evt_{uuid4().hex}",
             timestamp=utc_now(),
@@ -135,7 +135,7 @@ class Threadline:
             parent_flow_id=parent_flow_id or get_parent_flow_id(),
             operation_id=resolved_operation_id,
             parent_operation_id=resolved_parent_operation_id,
-            source_version_key=self._get_source_version_key(),
+            source_version_key=current_key,
         )
         return self.emitter.emit(event)
 
