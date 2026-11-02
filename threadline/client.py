@@ -1,9 +1,16 @@
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from threadline.instrumentations.base import InstrumentationBase
-from threadline.instrumentations.utils.install_instrumentation import install_instrumentations
-from .config import Settings
+from threadline.instrumentations.utils.install_instrumentation import (
+    install_instrumentations,
+)
+from threadline.integrations.db.models import DatabaseTelemetry
+from threadline.source_version_provider import SourceVersionProvider
+from threadline.telemetry.otel import ThreadlineTelemetry
+from threadline.tracing.auto_user_code import UserCodeAutoTracer
+
+from .config import RequestCaptureConfig, Settings
 from .context import (
     get_correlation_id,
     get_flow_id,
@@ -12,10 +19,14 @@ from .context import (
     get_parent_operation_id,
 )
 from .emitter import Emitter
-from .models import EventErrorInfo, HttpRequestEventFields, OtelTraceEventFields, ThreadlineEvent, SidecarAckResponse, utc_now
-from threadline.integrations.db.models import DatabaseTelemetry
-from threadline.telemetry.otel import ThreadlineTelemetry
-from threadline.tracing.auto_user_code import UserCodeAutoTracer
+from .models import (
+    EventErrorInfo,
+    HttpRequestEventFields,
+    OtelTraceEventFields,
+    SidecarAckResponse,
+    ThreadlineEvent,
+    utc_now,
+)
 
 _UNSET = object()
 
@@ -26,6 +37,7 @@ class Threadline:
         service_name: str,
         environment: str,
         sidecar_url: str,
+        project_key: str,
         timeout_seconds: float = 2.0,
         enabled: bool = True,
         auto_trace_project_root: str | None = None,
@@ -38,7 +50,9 @@ class Threadline:
         otel_output_file: str | None = None,
         auto_trace_enabled: bool = False,
         instrumentations: list[str] | None = None,
-
+        request_capture_config: RequestCaptureConfig | None = None,
+        telemetry_queue_capacity: int = 1_000,
+        telemetry_shutdown_timeout_seconds: float = 5.0,
     ):
         self.settings = Settings(
             service_name=service_name,
@@ -46,7 +60,18 @@ class Threadline:
             sidecar_url=sidecar_url,
             timeout_seconds=timeout_seconds,
             enabled=enabled,
+            project_key=project_key,
+            request_capture=(
+                request_capture_config
+                if request_capture_config is not None
+                else RequestCaptureConfig()
+            ),
+            telemetry_queue_capacity=telemetry_queue_capacity,
+            telemetry_shutdown_timeout_seconds=(
+                telemetry_shutdown_timeout_seconds
+            ),
         )
+        self.source_version_provider = SourceVersionProvider()
         self.emitter = Emitter(self.settings)
         self.telemetry = ThreadlineTelemetry(
             service_name=service_name,
@@ -72,6 +97,12 @@ class Threadline:
             install_instrumentations(self.instrumentations)
         )
 
+    def _get_source_version_key(self) -> UUID | None:
+        try:
+            return self.source_version_provider.get_current_key()
+        except Exception:
+            return None
+
     def emit(
         self,
         event_kind: str,
@@ -96,6 +127,7 @@ class Threadline:
             if parent_operation_id is _UNSET
             else parent_operation_id
         )
+        current_key = self._get_source_version_key()
         event = ThreadlineEvent(
             event_id=f"evt_{uuid4().hex}",
             timestamp=utc_now(),
@@ -115,6 +147,7 @@ class Threadline:
             parent_flow_id=parent_flow_id or get_parent_flow_id(),
             operation_id=resolved_operation_id,
             parent_operation_id=resolved_parent_operation_id,
+            source_version_key=current_key,
         )
         return self.emitter.emit(event)
 
@@ -190,12 +223,20 @@ class Threadline:
         )
 
     def close(self) -> None:
-        if self.auto_tracer is not None:
-            self.auto_tracer.uninstall()
+        try:
+            if self.auto_tracer is not None:
+                self.auto_tracer.uninstall()
 
-        # keep your existing emitter/session close here
-        if self.installed_instrumentations and len(self.installed_instrumentations) > 0:
-            for instrumentation in reversed(self.installed_instrumentations.values()):
-                instrumentation.uninstall()
-        self.telemetry.shutdown()
-        self.emitter.close()
+            if self.installed_instrumentations:
+                for instrumentation in reversed(
+                    self.installed_instrumentations.values()
+                ):
+                    instrumentation.uninstall()
+        finally:
+            try:
+                self.emitter.close()
+            finally:
+                self.telemetry.shutdown()
+
+    def flush(self, timeout_seconds: float | None = None) -> bool:
+        return self.emitter.flush(timeout_seconds=timeout_seconds)
