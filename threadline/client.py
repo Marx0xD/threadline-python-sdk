@@ -10,7 +10,7 @@ from threadline.source_version_provider import SourceVersionProvider
 from threadline.telemetry.otel import ThreadlineTelemetry
 from threadline.tracing.auto_user_code import UserCodeAutoTracer
 
-from .config import Settings
+from .config import RequestCaptureConfig, Settings
 from .context import (
     get_correlation_id,
     get_flow_id,
@@ -50,6 +50,9 @@ class Threadline:
         otel_output_file: str | None = None,
         auto_trace_enabled: bool = False,
         instrumentations: list[str] | None = None,
+        request_capture_config: RequestCaptureConfig | None = None,
+        telemetry_queue_capacity: int = 1_000,
+        telemetry_shutdown_timeout_seconds: float = 5.0,
     ):
         self.settings = Settings(
             service_name=service_name,
@@ -58,6 +61,15 @@ class Threadline:
             timeout_seconds=timeout_seconds,
             enabled=enabled,
             project_key=project_key,
+            request_capture=(
+                request_capture_config
+                if request_capture_config is not None
+                else RequestCaptureConfig()
+            ),
+            telemetry_queue_capacity=telemetry_queue_capacity,
+            telemetry_shutdown_timeout_seconds=(
+                telemetry_shutdown_timeout_seconds
+            ),
         )
         self.source_version_provider = SourceVersionProvider()
         self.emitter = Emitter(self.settings)
@@ -211,12 +223,20 @@ class Threadline:
         )
 
     def close(self) -> None:
-        if self.auto_tracer is not None:
-            self.auto_tracer.uninstall()
+        try:
+            if self.auto_tracer is not None:
+                self.auto_tracer.uninstall()
 
-        # keep your existing emitter/session close here
-        if self.installed_instrumentations and len(self.installed_instrumentations) > 0:
-            for instrumentation in reversed(self.installed_instrumentations.values()):
-                instrumentation.uninstall()
-        self.telemetry.shutdown()
-        self.emitter.close()
+            if self.installed_instrumentations:
+                for instrumentation in reversed(
+                    self.installed_instrumentations.values()
+                ):
+                    instrumentation.uninstall()
+        finally:
+            try:
+                self.emitter.close()
+            finally:
+                self.telemetry.shutdown()
+
+    def flush(self, timeout_seconds: float | None = None) -> bool:
+        return self.emitter.flush(timeout_seconds=timeout_seconds)

@@ -52,6 +52,7 @@ def test_emits_and_serializes_current_source_version_key(tmp_path, monkeypatch):
 
     try:
         acknowledgement = threadline.step("test.step")
+        assert threadline.flush(timeout_seconds=1.0)
         payload = threadline.emitter.client.requests[0]["json"]
 
         assert acknowledgement.accepted is True
@@ -68,6 +69,7 @@ def test_emits_with_null_source_version_key_when_state_is_unavailable(
 
     try:
         acknowledgement = threadline.transition("order", "123", "new", "paid")
+        assert threadline.flush(timeout_seconds=1.0)
         payload = threadline.emitter.client.requests[0]["json"]
 
         assert acknowledgement.accepted is True
